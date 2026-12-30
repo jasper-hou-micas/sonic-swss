@@ -87,6 +87,51 @@ bool L2mcOrch::isSuppressionEnabled(string vlan_alias) const
             ||it->second.unknown_ipv6_enabled || it->second.ipv6_link_local_enabled );
 }
 
+/* Port::m_l2mc_count is the number of SAI L2MC group members whose output is
+ * the port's bridge port, whichever path created them (a group member or a
+ * multicast router port): removeBridgePort relies on it. The VLAN's count
+ * follows. Kept in PortsOrch's own copy; *port, when given, is the caller's
+ * copy, brought in step. */
+void L2mcOrch::countMember(const string &port_alias, const string &vlan_alias, bool add, Port *port)
+{
+    Port p, vlan;
+
+    if (gPortsOrch->getPort(port_alias, p))
+    {
+        if (add)
+        {
+            p.m_l2mc_count++;
+        }
+        else if (p.m_l2mc_count > 0)
+        {
+            p.m_l2mc_count--;
+        }
+        else
+        {
+            SWSS_LOG_ERROR("port %s: an l2mc group member removed with none counted", port_alias.c_str());
+        }
+        gPortsOrch->setPort(port_alias, p);
+        if (port)
+        {
+            port->m_l2mc_count = p.m_l2mc_count;
+        }
+    }
+    if (gPortsOrch->getPort(vlan_alias, vlan))
+    {
+        if (add)
+        {
+            vlan.m_l2mc_count++;
+        }
+        else if (vlan.m_l2mc_count > 0)
+        {
+            vlan.m_l2mc_count--;
+        }
+        gPortsOrch->setPort(vlan_alias, vlan);
+    }
+    SWSS_LOG_NOTICE("port %s l2mc_count %u vlan %s l2mc_count %u",
+        port_alias.c_str(), p.m_l2mc_count, vlan_alias.c_str(), vlan.m_l2mc_count);
+}
+
 // bool L2mcOrch::bake()
 // {
 //     SWSS_LOG_ENTER();
@@ -116,8 +161,22 @@ bool L2mcOrch::AddL2mcGroupMember(const L2mcGroupKey &l2mc_GrpKey, string vlan_a
 
     auto l2mc_group = m_syncdL2mcEntries.at(vlan_alias).find(l2mc_GrpKey);
     /*Group member already exists */
-    if (l2mc_group->second.l2mc_group_members.find(port.m_alias) != l2mc_group->second.l2mc_group_members.end())
+    auto existing = l2mc_group->second.l2mc_group_members.find(port.m_alias);
+    if (existing != l2mc_group->second.l2mc_group_members.end())
+    {
+        if (!existing->second.is_l2mc_member)
+        {
+            /* Made for the port as a multicast router port: it is a group
+             * member now too. The SAI member is already counted on the port;
+             * the group's reference count takes the member. */
+            existing->second.is_l2mc_member = true;
+            increaseL2mcMemberRefCount(vlan_alias, l2mc_GrpKey);
+            SWSS_LOG_NOTICE("AddL2mcGroupMember: (%s,%s,%s) router port %s is a group member too",
+                            l2mc_GrpKey.source_address.to_string().c_str(), l2mc_GrpKey.group_address.to_string().c_str(),
+                            l2mc_GrpKey.vlan_alias.c_str(), port.m_alias.c_str());
+        }
         return true;
+    }
 
     SWSS_LOG_NOTICE("AddL2mcGroupMember: (%s,%s,%s) Add l2mc group member %s to l2mc_gid:%lx", 
                     l2mc_GrpKey.source_address.to_string().c_str(), l2mc_GrpKey.group_address.to_string().c_str(), 
@@ -146,13 +205,7 @@ bool L2mcOrch::AddL2mcGroupMember(const L2mcGroupKey &l2mc_GrpKey, string vlan_a
     l2mc_group->second.l2mc_group_members[port.m_alias].l2mc_member_id = l2mc_member_id;
     l2mc_group->second.l2mc_group_members[port.m_alias].is_l2mc_member = true;
     increaseL2mcMemberRefCount(vlan_alias, l2mc_GrpKey);
-
-    port.m_l2mc_count++;
-    gPortsOrch->setPort(port.m_alias, port);
-    vlan.m_l2mc_count++;
-    gPortsOrch->setPort(vlan.m_alias, vlan);
-    SWSS_LOG_NOTICE("port %s l2mc_count %u vlan %s l2mc_count %u",
-        port.m_alias.c_str(), port.m_l2mc_count, vlan.m_alias.c_str(), vlan.m_l2mc_count);
+    countMember(port.m_alias, vlan_alias, true, &port);
 
     return true;
 }
@@ -180,6 +233,11 @@ bool L2mcOrch::RemoveL2mcGroupMember(const L2mcGroupKey &l2mc_GrpKey, string vla
     /* l2mc group member already deleted or doesn't exists */
     if(l2mc_group_member == l2mc_group->second.l2mc_group_members.end())
         return true;
+
+    /* Only there as a multicast router port: no group member to remove (the
+     * router port's removal takes the SAI member). */
+    if (!l2mc_group_member->second.is_l2mc_member)
+        return true;
     
     /* Retain l2mc group member from deletion if mrouter port learnt on the
      * same member port where delete request recieved due to IGMP leave*/
@@ -197,14 +255,14 @@ bool L2mcOrch::RemoveL2mcGroupMember(const L2mcGroupKey &l2mc_GrpKey, string vla
         {
             SWSS_LOG_NOTICE("L2mc mrouter port is same as group member port (%s, %s, %d)", l2mc_GrpKey.source_address.to_string().c_str(),
                     l2mc_GrpKey.group_address.to_string().c_str(), vlan.m_vlan_info.vlan_id);
-        
-            if (l2mc_group_member != l2mc_group->second.l2mc_group_members.end())
-            {
-                l2mc_group->second.l2mc_group_members[port.m_alias].is_l2mc_member = false;
-            }
-            /* If it is the last memember, IGMP leave should be allowed to delete the member */
-            if(m_syncdL2mcEntries[vlan_alias][l2mc_GrpKey].ref_count != 1)
-                return true;
+
+            /* The SAI member stays for the router port (RemoveL2mcMrouterPort
+             * takes it, and counts it off the port); the group loses the
+             * member. When it was the last, the caller removes the entry,
+             * this member with it. */
+            l2mc_group_member->second.is_l2mc_member = false;
+            decreaseL2mcMemberRefCount(vlan_alias, l2mc_GrpKey);
+            return true;
         }
     }
 
@@ -224,13 +282,7 @@ bool L2mcOrch::RemoveL2mcGroupMember(const L2mcGroupKey &l2mc_GrpKey, string vla
         }
         decreaseL2mcMemberRefCount(vlan_alias, l2mc_GrpKey);
         l2mc_group->second.l2mc_group_members.erase(l2mc_group_member);
-
-        port.m_l2mc_count--;
-        gPortsOrch->setPort(port.m_alias, port);
-        vlan.m_l2mc_count--;
-        gPortsOrch->setPort(vlan.m_alias, vlan);
-        SWSS_LOG_NOTICE("port %s l2mc_count %u vlan %s l2mc_count %u",
-            port.m_alias.c_str(), port.m_l2mc_count, vlan.m_alias.c_str(), vlan.m_l2mc_count);
+        countMember(port.m_alias, vlan_alias, false, &port);
     }
     return true;
 }
@@ -282,15 +334,12 @@ bool L2mcOrch::RemoveL2mcGroupMembers(const L2mcGroupKey &l2mc_GrpKey, string vl
                            l2mc_group_member->second.l2mc_member_id, l2mc_group->second.l2mc_group_id, status);
             return false;
         }
-        decreaseL2mcMemberRefCount(vlan_alias, l2mc_GrpKey);
+        if (l2mc_group_member->second.is_l2mc_member)
+        {
+            decreaseL2mcMemberRefCount(vlan_alias, l2mc_GrpKey);
+        }
         l2mc_group_member = l2mc_group->second.l2mc_group_members.erase(l2mc_group_member);
-
-        port.m_l2mc_count--;
-        gPortsOrch->setPort(port.m_alias, port);
-        vlan.m_l2mc_count--;
-        gPortsOrch->setPort(vlan.m_alias, vlan);
-        SWSS_LOG_NOTICE("port %s l2mc_count %u vlan %s l2mc_count %u",
-            port.m_alias.c_str(), port.m_l2mc_count, vlan.m_alias.c_str(), vlan.m_l2mc_count);
+        countMember(port.m_alias, vlan_alias, false);
     }
     return true;
 }
@@ -421,6 +470,31 @@ bool L2mcOrch::RemoveL2mcEntry(const L2mcGroupKey &key, Port &vlan)
                      key.group_address.to_string().c_str(), vlan.m_vlan_info.vlan_id);
         return true;
     }
+    l2mc_group_id = getL2mcGroupId(vlan.m_alias, key);
+
+    /* The members first (the router ports' members a group keeps when its
+     * last group member leaves), the entry after them: a member the SAI
+     * refuses then leaves the entry, the group and the record as they are,
+     * for a later removal to finish. Removed the other way round, a refusal
+     * left the record of an entry no longer in the chip; every later removal
+     * of it failed SAI_STATUS_ITEM_NOT_FOUND, and members joining it later
+     * never made it again. */
+    for (auto l2mc_group_member = l2mc_group->second.l2mc_group_members.begin();
+         l2mc_group_member != l2mc_group->second.l2mc_group_members.end();)
+    {
+        status = sai_l2mc_group_api->remove_l2mc_group_member(l2mc_group_member->second.l2mc_member_id);
+        if (status != SAI_STATUS_SUCCESS)
+        {
+            SWSS_LOG_ERROR("RemoveL2mcEntry: Failed to remove mrouter from l2mc group member %lx, rv:%d",
+                           l2mc_group_member->second.l2mc_member_id, status);
+            return false;
+        }
+        if (l2mc_group_member->second.is_l2mc_member)
+            l2mc_group->second.ref_count--;
+        countMember(l2mc_group_member->first, vlan.m_alias, false);
+        l2mc_group_member = l2mc_group->second.l2mc_group_members.erase(l2mc_group_member);
+    }
+
     /*Remove l2mc entry */
     l2mc_entry.switch_id = gSwitchId;
     copy(l2mc_entry.source, key.source_address);
@@ -446,24 +520,10 @@ bool L2mcOrch::RemoveL2mcEntry(const L2mcGroupKey &key, Port &vlan)
                         key.source_address.to_string().c_str(), key.group_address.to_string().c_str(), vlan.m_vlan_info.vlan_id, status);
         return false;
     }
-    l2mc_group_id = getL2mcGroupId(vlan.m_alias, key);
 
     SWSS_LOG_NOTICE("RemoveL2mcEntry: (%s,%s,%d) Delete l2mc group %lx", key.source_address.to_string().c_str(),
                     key.group_address.to_string().c_str(), vlan.m_vlan_info.vlan_id, l2mc_group_id);
 
-    /* Remove all mrouter ports added as group members */
-    for (auto l2mc_group_member = l2mc_group->second.l2mc_group_members.begin();
-         l2mc_group_member != l2mc_group->second.l2mc_group_members.end();)
-    {
-        status = sai_l2mc_group_api->remove_l2mc_group_member(l2mc_group_member->second.l2mc_member_id);
-        if (status != SAI_STATUS_SUCCESS)
-        {
-            SWSS_LOG_ERROR("RemoveL2mcEntry: Failed to remove mrouter from l2mc group member %lx, rv:%d",
-                           l2mc_group_member->second.l2mc_member_id, status);
-            return false;
-        }
-        l2mc_group_member = l2mc_group->second.l2mc_group_members.erase(l2mc_group_member);
-    }
     /* Remove l2mc group */
     status = sai_l2mc_group_api->remove_l2mc_group(l2mc_group_id);
     if (status != SAI_STATUS_SUCCESS)
@@ -534,6 +594,7 @@ bool L2mcOrch::RemoveL2mcEntrys(Port &vlan)
                             l2mc_group_member->second.l2mc_member_id, status);
                 return false;
             }
+            countMember(l2mc_group_member->first, vlan.m_alias, false);
             l2mc_group_member = l2mc_group->second.l2mc_group_members.erase(l2mc_group_member);
         }
         /* Remove l2mc group */
@@ -596,6 +657,7 @@ bool L2mcOrch::AddL2mcMrouterPort(const L2mcGroupKey &l2mc_GrpKey, string vlan, 
     SWSS_LOG_NOTICE("AddL2mcMrouterPort: Success to add mrouter port %s as l2mc group member to l2mc-grp:%lx rv:%d",
                         port.m_alias.c_str(), l2mc_group->second.l2mc_group_id, status);
     l2mc_group->second.l2mc_group_members[port.m_alias].l2mc_member_id = l2mc_member_id;
+    countMember(port.m_alias, vlan, true, &port);
     return true;
 }
 
@@ -633,6 +695,7 @@ bool L2mcOrch::RemoveL2mcMrouterPort(const L2mcGroupKey &l2mc_GrpKey, string vla
         }
 
         l2mc_group_members.erase(l2mc_group_member);
+        countMember(port, vlan, false);
 
         SWSS_LOG_NOTICE("RemoveL2mcMrouterPort: Success to remove l2mc mrouter group member %lx, from l2mc-grp:%lx rv:%d",
                         member_id, group_id, status);
@@ -1347,7 +1410,8 @@ void L2mcOrch::doL2mcMrouterTask(Consumer &consumer)
 
         if (op == SET_COMMAND)
         {
-            mrouter_ports->push_back(port_alias);
+            if (find(mrouter_ports->begin(), mrouter_ports->end(), port_alias) == mrouter_ports->end())
+                mrouter_ports->push_back(port_alias);
 
             if (addMrouterPortToL2mcEntries(vlan_alias, port, protocol))
             {
@@ -1500,6 +1564,163 @@ bool L2mcOrch::removeL2mcFromVlan(string vlan_alias)
     
     return true;
 
+}
+
+/* Drop every group member whose output is the port's bridge port, in one VLAN
+ * (the port is leaving it) or in all of them (its bridge port is about to go),
+ * and the port's place in those VLANs' router-port lists, without waiting for
+ * the deletes l2mcd sends: a member outside its VLAN carries nothing, and a
+ * bridge port removal that waits on them was refused with the bridge port
+ * already down. A group left without a member goes, as on a leave. l2mcd's
+ * later deletes find nothing and are done. */
+bool L2mcOrch::removeL2mcPortMembers(const Port &port, const string &vlan_alias)
+{
+    SWSS_LOG_ENTER();
+
+    vector<string> vlans;
+    for (const auto &v : m_syncdL2mcEntries)
+    {
+        if (vlan_alias.empty() || v.first == vlan_alias)
+            vlans.push_back(v.first);
+    }
+    for (const auto &v : vlans)
+    {
+        vector<L2mcGroupKey> emptied;
+        for (auto &e : m_syncdL2mcEntries.at(v))
+        {
+            auto m = e.second.l2mc_group_members.find(port.m_alias);
+            if (m == e.second.l2mc_group_members.end())
+                continue;
+            sai_status_t status = sai_l2mc_group_api->remove_l2mc_group_member(m->second.l2mc_member_id);
+            if (status != SAI_STATUS_SUCCESS)
+            {
+                SWSS_LOG_ERROR("removeL2mcPortMembers: Failed to remove l2mc group member %lx of %s from l2mc-grp:%lx rv:%d",
+                               m->second.l2mc_member_id, port.m_alias.c_str(), e.second.l2mc_group_id, status);
+                return false;
+            }
+            SWSS_LOG_NOTICE("removeL2mcPortMembers: (%s,%s,%s) l2mc group member %s removed with its port",
+                            e.first.source_address.to_string().c_str(), e.first.group_address.to_string().c_str(),
+                            v.c_str(), port.m_alias.c_str());
+            if (m->second.is_l2mc_member)
+                e.second.ref_count--;
+            e.second.l2mc_group_members.erase(m);
+            countMember(port.m_alias, v, false);
+            if (e.second.ref_count <= 0)
+                emptied.push_back(e.first);
+        }
+        Port vlan;
+        if (!emptied.empty() && gPortsOrch->getPort(v, vlan))
+        {
+            for (const auto &key : emptied)
+                RemoveL2mcEntry(key, vlan);
+        }
+    }
+    for (auto *lists : {&mrouter_ports_ipv4_per_vlan, &mrouter_ports_ipv6_per_vlan})
+    {
+        for (auto it = lists->begin(); it != lists->end();)
+        {
+            if (vlan_alias.empty() || it->first == vlan_alias)
+            {
+                auto &ports = it->second;
+                ports.erase(std::remove(ports.begin(), ports.end(), port.m_alias), ports.end());
+            }
+            if (it->second.empty())
+                it = lists->erase(it);
+            else
+                it++;
+        }
+    }
+    return true;
+}
+
+/* A LAG's L2MC group members, taken out of the chip before its distributing
+ * members change and made again after (PortsOrch::doLagMemberTask). The
+ * Broadcom legacy-TH SAI (libsaibcm 13.2.1) programs a LAG's member as one
+ * egress per LAG member then distributing and never follows a change: a
+ * member that starts distributing later gets no copy of the group's frames,
+ * one that stops keeps them, and removing the L2MC member, which takes one
+ * egress per member distributing at that time, is refused
+ * SAI_STATUS_ITEM_NOT_FOUND for a port it never added -- after removing the
+ * ports before it, so not even the original set can remove it again (seen on
+ * a Celestica DX010, 2026-11-15). Made again, the member takes the new set.
+ * The records, the counts and the group's ref_count stay: the member is gone
+ * from the chip only between the two calls. */
+bool L2mcOrch::detachLagMembers(const Port &lag)
+{
+    SWSS_LOG_ENTER();
+
+    bool detached = false;
+    for (auto &v : m_syncdL2mcEntries)
+    {
+        for (auto &e : v.second)
+        {
+            auto m = e.second.l2mc_group_members.find(lag.m_alias);
+            if (m == e.second.l2mc_group_members.end() || m->second.l2mc_member_id == SAI_NULL_OBJECT_ID)
+                continue;
+            sai_status_t status = sai_l2mc_group_api->remove_l2mc_group_member(m->second.l2mc_member_id);
+            if (status != SAI_STATUS_SUCCESS)
+            {
+                /* Kept as it is: the next change of the set may let it go */
+                SWSS_LOG_ERROR("detachLagMembers: (%s,%s,%s) failed to take l2mc group member %lx of %s out before its LAG members change, rv:%d",
+                               e.first.source_address.to_string().c_str(), e.first.group_address.to_string().c_str(),
+                               v.first.c_str(), m->second.l2mc_member_id, lag.m_alias.c_str(), status);
+                continue;
+            }
+            m->second.l2mc_member_id = SAI_NULL_OBJECT_ID;
+            detached = true;
+        }
+    }
+    return detached;
+}
+
+void L2mcOrch::attachLagMembers(const Port &lag)
+{
+    SWSS_LOG_ENTER();
+
+    size_t made = 0;
+    for (auto &v : m_syncdL2mcEntries)
+    {
+        vector<L2mcGroupKey> lost;
+        for (auto &e : v.second)
+        {
+            auto m = e.second.l2mc_group_members.find(lag.m_alias);
+            if (m == e.second.l2mc_group_members.end() || m->second.l2mc_member_id != SAI_NULL_OBJECT_ID)
+                continue;
+
+            vector<sai_attribute_t> attrs(2);
+            attrs[0].id = SAI_L2MC_GROUP_MEMBER_ATTR_L2MC_GROUP_ID;
+            attrs[0].value.oid = e.second.l2mc_group_id;
+            attrs[1].id = SAI_L2MC_GROUP_MEMBER_ATTR_L2MC_OUTPUT_ID;
+            attrs[1].value.oid = lag.m_bridge_port_id;
+            sai_object_id_t member_id = SAI_NULL_OBJECT_ID;
+            sai_status_t status = sai_l2mc_group_api->create_l2mc_group_member(&member_id, gSwitchId,
+                                                                              (uint32_t)attrs.size(), attrs.data());
+            if (status != SAI_STATUS_SUCCESS)
+            {
+                /* No member in the chip: the record goes too, counted off */
+                SWSS_LOG_ERROR("attachLagMembers: (%s,%s,%s) failed to make l2mc group member %s again, rv:%d; dropped",
+                               e.first.source_address.to_string().c_str(), e.first.group_address.to_string().c_str(),
+                               v.first.c_str(), lag.m_alias.c_str(), status);
+                if (m->second.is_l2mc_member)
+                    e.second.ref_count--;
+                e.second.l2mc_group_members.erase(m);
+                countMember(lag.m_alias, v.first, false);
+                if (e.second.ref_count <= 0)
+                    lost.push_back(e.first);
+                continue;
+            }
+            m->second.l2mc_member_id = member_id;
+            made++;
+        }
+        Port vlan;
+        if (!lost.empty() && gPortsOrch->getPort(v.first, vlan))
+        {
+            for (const auto &key : lost)
+                RemoveL2mcEntry(key, vlan);
+        }
+    }
+    if (made)
+        SWSS_LOG_NOTICE("attachLagMembers: %zu l2mc group members of %s made again for its LAG members", made, lag.m_alias.c_str());
 }
 
 void L2mcOrch::update(SubjectType type, void *cntx)

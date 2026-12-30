@@ -101,6 +101,9 @@ public:
     bool RemoveL2mcGroupMembers(const L2mcGroupKey&, string vlan);
     bool isSuppressionEnabled(string vlan_alias) const;
     void removeMrouterPortFromL2mcEntries(string vlan, string mrouterport,string protocol);
+    bool removeL2mcPortMembers(const Port &port, const string &vlan_alias = "");
+    bool detachLagMembers(const Port &lag);
+    void attachLagMembers(const Port &lag);
 
 private:
 
@@ -130,6 +133,7 @@ private:
     bool AddL2mcMrouterPort(const L2mcGroupKey &l2mc_grpKey, string vlan, Port &port);
     bool RemoveL2mcMrouterPort(const L2mcGroupKey &l2mc_grpKey, string vlan, string port);
     bool addMrouterPortToL2mcEntries(string vlan, Port &port,string protocol);
+    void countMember(const string &port_alias, const string &vlan_alias, bool add, Port *port = nullptr);
     //void removeMrouterPortFromL2mcEntries(string vlan, string mrouterport);
     bool dealOptimisedMuliticastFlood(string vlan,bool flag);
     bool dealLinkLocalGroupsSuppress(string vlan,bool flag);

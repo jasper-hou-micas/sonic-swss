@@ -6242,6 +6242,23 @@ void PortsOrch::doLagMemberTask(Consumer &consumer)
             }
         }
 
+        /* Every change below can change which members the LAG distributes
+         * on; L2mcOrch takes the LAG's L2MC group members out of the chip
+         * before it and makes them again when this entry is done
+         * (L2mcOrch::detachLagMembers: the SAI fixes a LAG member's egress
+         * ports when it is made). */
+        struct LagL2mcRefresh
+        {
+            Port lag;
+            bool detached;
+            LagL2mcRefresh(const Port &l) : lag(l), detached(gL2mcOrch && gL2mcOrch->detachLagMembers(l)) {}
+            ~LagL2mcRefresh()
+            {
+                if (detached)
+                    gL2mcOrch->attachLagMembers(lag);
+            }
+        } l2mcRefresh(lag);
+
         /* Update a LAG member */
         if (op == SET_COMMAND)
         {
@@ -7210,6 +7227,26 @@ bool PortsOrch::removeBridgePort(Port &port)
     {
         return true;
     }
+
+    /* Remove L2MC group members before anything of the bridge port changes: a
+     * port in no VLAN is in no group, and a refusal after the admin down below
+     * left the bridge port down, to be reused as it was by the next VLAN
+     * member add. */
+    if (gL2mcOrch)
+    {
+        if (!gL2mcOrch->removeL2mcPortMembers(port))
+        {
+            return false;
+        }
+        port.m_l2mc_count = m_portList[port.m_alias].m_l2mc_count;
+    }
+    if (port.m_l2mc_count != 0)
+    {
+        SWSS_LOG_ERROR("port %s: l2mc_count %u with no l2mc group member left; reset to 0",
+            port.m_alias.c_str(), port.m_l2mc_count);
+        port.m_l2mc_count = 0;
+    }
+
     /* Set bridge port admin status to DOWN */
     sai_attribute_t attr;
     attr.id = SAI_BRIDGE_PORT_ATTR_ADMIN_STATE;
@@ -7236,13 +7273,6 @@ bool PortsOrch::removeBridgePort(Port &port)
     
     /* Remove STP ports before bridge port deletion*/
     gStpOrch->removeStpPorts(port);
-
-    /* Remove L2MC ports before bridge port deletion*/
-    if (port.m_l2mc_count != 0)
-    {
-        SWSS_LOG_NOTICE("port %s still has references to a Layer 2 multicast group member.", port.m_alias.c_str());
-        return false;
-    }
 
     //Flush the FDB entires corresponding to the port
     gFdbOrch->flushFDBEntries(port.m_bridge_port_id, SAI_NULL_OBJECT_ID);
@@ -7803,9 +7833,22 @@ bool PortsOrch::removeVlanMember(Port &vlan, Port &port, string end_point_ip)
         return removeVlanEndPointIp(vlan, port, end_point_ip);
     }
 
-    gL2mcOrch->removeMrouterPortFromL2mcEntries(vlan.m_alias,port.m_alias,"V4");
-    gL2mcOrch->removeMrouterPortFromL2mcEntries(vlan.m_alias,port.m_alias,"V6");
-    
+    if (gL2mcOrch)
+    {
+        gL2mcOrch->removeMrouterPortFromL2mcEntries(vlan.m_alias,port.m_alias,"V4");
+        gL2mcOrch->removeMrouterPortFromL2mcEntries(vlan.m_alias,port.m_alias,"V6");
+        /* and the port's group members in this VLAN, whatever l2mcd has yet
+         * to delete */
+        if (!gL2mcOrch->removeL2mcPortMembers(port, vlan.m_alias))
+        {
+            return false;
+        }
+        /* L2mcOrch keeps the counts in m_portList: the copies here must not
+         * write the old ones back below */
+        port.m_l2mc_count = m_portList[port.m_alias].m_l2mc_count;
+        vlan.m_l2mc_count = m_portList[vlan.m_alias].m_l2mc_count;
+    }
+
     sai_object_id_t vlan_member_id;
     sai_vlan_tagging_mode_t sai_tagging_mode;
     auto vlan_member = m_portVlanMember[port.m_alias].find(vlan.m_vlan_info.vlan_id);
